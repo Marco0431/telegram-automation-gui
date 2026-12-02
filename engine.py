@@ -18,6 +18,9 @@ from config import _base_dir, default_ai_prompt, default_chat_prompt
 from engine_i18n import translate
 
 log = logging.getLogger("tgbot")
+# Operations that use the current login/session can be superseded by disconnect.
+SESSION_COMMANDS = {"connect", "send_code", "submit_code", "submit_2fa", "list_dialogs", "start", "checkin_now"}
+CONNECT_TIMEOUT = 30
 SESSION_PATH = os.path.join(_base_dir(), "userbot.session")
 
 
@@ -43,6 +46,12 @@ class BotEngine:
         self._loop = None
         self._thread = None
         self._main_task = None
+        self._commands = None
+        self._session_command = None
+        self._session_epoch = 0
+        self._reply_group_ids = None
+        self._closing_client = None
+        self._command_epoch = 0
         self.client = None
         self._auth_phone = None
         self._self_id = None
@@ -97,26 +106,59 @@ class BotEngine:
 
     def send(self, cmd):
         self._cmd.put(deepcopy(cmd))
-        if cmd.get("type") == "shutdown" and self._loop and self._main_task:
+        if self._loop:
             try:
-                self._loop.call_soon_threadsafe(self._main_task.cancel)
+                self._loop.call_soon_threadsafe(self._deliver_commands)
             except RuntimeError:
                 pass  # The loop has already finished its cleanup.
 
+    def _deliver_commands(self):
+        """Transfer GUI input to the loop, interrupting an obsolete session command."""
+        if self._commands is None:
+            return
+        while True:
+            try:
+                cmd = self._cmd.get_nowait()
+            except queue.Empty:
+                return
+            kind = cmd.get("type")
+            if kind in ("disconnect", "shutdown"):
+                self._command_epoch += 1
+                if self._session_command is not None:
+                    if kind == "shutdown":
+                        self._main_task.cancel()
+                    else:
+                        self._session_command.cancel()
+            self._commands.put_nowait((self._command_epoch, cmd))
+
     async def _main(self):
+        self._loop = asyncio.get_running_loop()
         self._main_task = asyncio.current_task()
+        self._commands = asyncio.Queue()
+        self._deliver_commands()
         self._message("status", "idle", state="idle")
         try:
             while True:
-                try:
-                    cmd = self._cmd.get_nowait()
-                except queue.Empty:
-                    await asyncio.sleep(0.1)
-                    continue
-                if cmd.get("type") == "shutdown":
+                epoch, cmd = await self._commands.get()
+                kind = cmd.get("type")
+                if kind == "shutdown":
                     break
                 try:
-                    await self._dispatch(cmd)
+                    if kind in SESSION_COMMANDS:
+                        if epoch != self._command_epoch:
+                            continue
+                        self._session_epoch = epoch
+                        self._session_command = asyncio.create_task(self._dispatch(cmd))
+                        try:
+                            # Child cancellation is a normal disconnect; parent cancellation
+                            # still propagates through gather and reaches shutdown cleanup.
+                            result, = await asyncio.gather(self._session_command, return_exceptions=True)
+                            if isinstance(result, Exception):
+                                raise result
+                        finally:
+                            self._session_command = None
+                    else:
+                        await self._dispatch(cmd)
                 except Exception as exc:
                     log.exception("Engine command failed")
                     self._message("log", "command_failed", error=str(exc))
@@ -124,6 +166,7 @@ class BotEngine:
                         state = "ready" if await self._authorized() else "idle"
                         self._message("status", "command_failed", state=state, error=str(exc))
         finally:
+            self._commands = None
             if self._test_task and not self._test_task.done():
                 self._test_task.cancel()
                 await asyncio.gather(self._test_task, return_exceptions=True)
@@ -187,20 +230,23 @@ class BotEngine:
         self._message("status", "connecting", state="connecting")
         try:
             self.client = TelegramClient(SESSION_PATH, api_id, api_hash, proxy=self._build_proxy())
-            await asyncio.wait_for(self.client.connect(), timeout=30)
-            if await self.client.is_user_authorized():
+            await asyncio.wait_for(self.client.connect(), timeout=CONNECT_TIMEOUT)
+            self._check_session_epoch()
+            authorized = await asyncio.wait_for(self.client.is_user_authorized(), timeout=CONNECT_TIMEOUT)
+            self._check_session_epoch()
+            if authorized:
                 await self._after_login()
             else:
                 self._message("status", "need_phone", state="need_phone")
         except Exception as exc:
-            if self.client is not None:
-                try:
-                    await self.client.disconnect()
-                except Exception:
-                    pass
-            self.client = None
-            self._message("status", "connect_failed", state="connect_failed", error=str(exc))
-            self._message("log", "connect_failed", error=str(exc))
+            await self._disconnect(emit_status=False)
+            error = self._text("connection_timeout") if isinstance(exc, asyncio.TimeoutError) else str(exc)
+            self._message("status", "connect_failed", state="connect_failed", error=error)
+            self._message("log", "connect_failed", error=error)
+
+    def _check_session_epoch(self):
+        if self._session_command is asyncio.current_task() and self._session_epoch != self._command_epoch:
+            raise asyncio.CancelledError
 
     def _build_proxy(self):
         if not self.cfg.get("proxy_enabled"):
@@ -245,6 +291,7 @@ class BotEngine:
 
     async def _after_login(self):
         me = await self.client.get_me()
+        self._check_session_epoch()
         self._self_id = me.id
         name = me.first_name or me.username or "?"
         self._message("status", "logged_in", state="ready", name=name)
@@ -256,14 +303,21 @@ class BotEngine:
         await self._stop(emit_status=False)
         client, self.client = self.client, None
         if client is not None:
-            try:
-                await asyncio.wait_for(client.disconnect(), timeout=5)
-            except Exception:
-                log.exception("Telegram disconnect failed")
+            self._closing_client = asyncio.create_task(self._close_client(client))
+        if self._closing_client is not None:
+            # A disconnect during error recovery must finish closing the same client.
+            await asyncio.shield(self._closing_client)
+            self._closing_client = None
         self._self_id = None
         self._ai_handler = None
         if emit_status:
             self._message("status", "disconnected", state="idle")
+
+    async def _close_client(self, client):
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=5)
+        except Exception:
+            log.exception("Telegram disconnect failed")
 
     async def _list_dialogs(self):
         if not await self._authorized():
@@ -272,6 +326,7 @@ class BotEngine:
         groups = []
         try:
             async for dialog in self.client.iter_dialogs():
+                self._check_session_epoch()
                 if dialog.is_group or dialog.is_channel:
                     kind = "group" if dialog.is_group else "channel"
                     groups.append({"id": dialog.id, "name": dialog.name or self._text("unnamed"),
@@ -279,6 +334,7 @@ class BotEngine:
         except Exception as exc:
             self._message("log", "groups_failed", error=str(exc))
             return
+        self._check_session_epoch()
         self._emit("dialogs", groups=groups)
         self._message("log", "groups_loaded", count=len(groups))
 
@@ -309,6 +365,7 @@ class BotEngine:
     async def _stop(self, emit_status=True):
         was_running = self._started
         self._started = False
+        self._reply_group_ids = None
         self._generation += 1
         tasks = set(self._tasks) | self._reply_tasks
         if self._checkin_task and not self._checkin_task.done():
@@ -451,14 +508,17 @@ class BotEngine:
         self.client.add_event_handler(self._ai_handler, events.NewMessage())
 
     async def _on_message(self, event):
-        settings = self._snapshot()
-        if not self._started or not settings.get("ai_enabled") or self._ai_busy:
+        if not self._started or self._ai_busy or not self.cfg.get("ai_enabled"):
             return
         message = event.message
         if message.out or not message.text or not message.text.strip():
             return
-        if message.chat_id not in {int(g["id"]) for g in settings.get("ai_reply_groups", [])}:
+        # The UI applies task settings between runs; discard this index on stop.
+        if self._reply_group_ids is None:
+            self._reply_group_ids = {int(group["id"]) for group in self.cfg.get("ai_reply_groups", [])}
+        if message.chat_id not in self._reply_group_ids:
             return
+        settings = self._snapshot()
         client, generation = self.client, self._generation
         interval = int(settings.get("ai_reply_interval", 60))
         if time.monotonic() - self._ai_last < interval:
