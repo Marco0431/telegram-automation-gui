@@ -6,6 +6,7 @@ MESSAGES = {
     "credentials_missing": ("请填写 Telegram API ID 和 API hash。", "Enter your Telegram API ID and API hash."),
     "api_id_invalid": ("Telegram API ID 必须是正整数。", "Telegram API ID must be a positive integer."),
     "connecting": ("正在连接 Telegram…", "Connecting to Telegram…"),
+    "connection_timeout": ("连接超时", "Connection timed out"),
     "connect_failed": ("连接失败，请检查网络和代理：{error}", "Connection failed; check your network and proxy: {error}"),
     "need_phone": ("请输入包含国家区号的手机号。", "Enter your phone number with its country code."),
     "phone_empty": ("手机号不能为空。", "The phone number cannot be empty."),

@@ -223,6 +223,78 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.client.disconnect.assert_awaited_once()
         self.assertIsNone(self.engine.client)
 
+    async def test_disconnect_cancels_connection_and_stale_commands_before_reconnect(self):
+        entered = asyncio.Event()
+        async def slow_connect():
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return  # A late connection must not publish a ready status.
+        self.engine.client = None
+        self.engine._started = False
+        self.cfg.data.update(api_id="123", api_hash="fixture")
+        old_client, new_client = fake_client(), fake_client(authorized=False)
+        old_client.connect = slow_connect
+        new_client.connect = AsyncMock()
+        finished = asyncio.Event()
+        old_message = self.engine._message
+        def record(*args, **kwargs):
+            old_message(*args, **kwargs)
+            if kwargs.get("state") == "need_phone":
+                finished.set()
+        self.engine._message = record
+        with patch("engine.TelegramClient", side_effect=[old_client, new_client]):
+            self.engine.send({"type": "connect"})
+            main = asyncio.create_task(self.engine._main())
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                self.engine.send({"type": "list_dialogs"})
+                self.engine.send({"type": "disconnect"})
+                self.engine.send({"type": "connect"})
+                await asyncio.wait_for(finished.wait(), 1)
+                old_client.disconnect.assert_awaited_once()
+                self.assertIs(self.engine.client, new_client)
+                states = [e["state"] for e in self.events() if e["kind"] == "status"]
+                self.assertEqual(states, ["idle", "connecting", "idle", "connecting", "need_phone"])
+            finally:
+                self.engine.send({"type": "shutdown"})
+                await asyncio.gather(main, return_exceptions=True)
+        new_client.disconnect.assert_awaited_once()
+
+    async def test_connect_timeout_closes_client_once_and_reports_error(self):
+        self.cfg.data.update(api_id="123", api_hash="fixture")
+        self.engine.client = None
+        async def slow_connect():
+            await asyncio.Event().wait()
+        self.client.connect = slow_connect
+        with patch("engine.TelegramClient", return_value=self.client), patch("engine.CONNECT_TIMEOUT", 0.01):
+            await self.engine._connect()
+        self.client.disconnect.assert_awaited_once()
+        self.assertIsNone(self.engine.client)
+        events = self.events()
+        self.assertIn("timed out", events[-1]["msg"])
+        self.assertEqual(events[-2]["state"], "connect_failed")
+
+    async def test_inactive_messages_do_not_copy_configuration(self):
+        with patch.object(self.cfg, "snapshot", side_effect=AssertionError("unnecessary copy")):
+            self.engine._started = False
+            await self.engine._on_message(None)
+            self.engine._started = True
+            self.cfg.data["ai_enabled"] = False
+            await self.engine._on_message(None)
+
+    async def test_unrelated_groups_reuse_index_until_next_run(self):
+        event = SimpleNamespace(message=message())
+        event.message.chat_id = -999
+        with patch.object(self.cfg, "get", wraps=self.cfg.get) as get, patch.object(self.cfg, "snapshot") as snapshot:
+            await self.engine._on_message(event)
+            await self.engine._on_message(event)
+            self.assertEqual([c.args[0] for c in get.call_args_list].count("ai_reply_groups"), 1)
+            snapshot.assert_not_called()
+        await self.engine._stop()
+        self.assertIsNone(self.engine._reply_group_ids)
+
     async def test_shutdown_interrupts_pending_connection_operation(self):
         started = asyncio.Event()
         async def blocked_connect():
